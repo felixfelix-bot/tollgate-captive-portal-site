@@ -44,6 +44,7 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 BIN="$TMP/bin"
 SHADOW="$TMP/etc/shadow"
 MARKER="$TMP/etc/admin-credential-provisional"
+WIFI_MARKER="$TMP/etc/private-wifi-credential-provisional"
 CALLS="$TMP/tollgate.calls"
 JSON_OUT="$TMP/json.out"
 mkdir -p "$BIN" "$TMP/etc"
@@ -98,10 +99,12 @@ run_method() {
     if [ -n "$_in" ]; then
         OUT=$(printf '%s' "$_in" | \
             TOLLGATE_SHADOW_FILE="$SHADOW" ADMIN_PROVISIONAL_MARKER="$MARKER" \
+            PRIVATE_WIFI_PROVISIONAL_MARKER="$WIFI_MARKER" \
             TOLLGATE_CALLS="$CALLS" \
             JSON_OUT="$JSON_OUT" PATH="$BIN:$PATH" sh "$TMP/plugin.sh" call "$_m" 2>&1)
     else
         OUT=$(TOLLGATE_SHADOW_FILE="$SHADOW" ADMIN_PROVISIONAL_MARKER="$MARKER" \
+            PRIVATE_WIFI_PROVISIONAL_MARKER="$WIFI_MARKER" \
             TOLLGATE_CALLS="$CALLS" \
             JSON_OUT="$JSON_OUT" PATH="$BIN:$PATH" sh "$TMP/plugin.sh" call "$_m" 2>&1)
     fi
@@ -277,6 +280,99 @@ if printf '%s' "$OUT" | grep -q 's error=no-admin-credential' && [ -f "$MARKER" 
     ok "(f12) the claim fails closed when the credential state is unreadable"
 else
     bad "(f12) the claim did not fail closed on an unreadable shadow (out: $OUT)"
+fi
+
+# --- (j) the SECOND dead-end: the WiFi marker outlives the admin one -----------
+# State: the owner already chose a ROOT password (admin marker gone) while the
+# install left the management-WiFi key at the package default (WiFi marker
+# stands). This is reachable: `passwd root`/LuCI/the installer set a root
+# password without touching the radios, and the board's forced screen is
+# unbypassable in exactly this state (`requiresPasswordChoice` fires on either
+# marker). If `admin_credential_setup` — the ONLY method that writes the private
+# PSK and drops the WiFi marker — is gated on the ADMIN marker alone, the owner
+# can neither finish the flow nor reach the dashboard: a second dead-end, and a
+# router that keeps a WiFi password nobody chose.
+wifi_provisional_marker() { printf 'default, not chosen\n' > "$WIFI_MARKER"; }
+no_wifi_provisional_marker() { rm -f "$WIFI_MARKER"; }
+
+shadow_set
+no_provisional_marker
+wifi_provisional_marker
+run_method admin_credential_setup \
+    '{"password":"ownerchosen1","password2":"ownerchosen1","wifi_passphrase":"ownerwifi123"}'
+if printf '%s' "$OUT" | grep -q 's error=not-provisional'; then
+    bad "(j) the WiFi-only provisional state is a DEAD END: admin_credential_setup refused (not-provisional) although the WiFi marker stands, so the defaulted key can never be replaced from the board"
+else
+    ok "(j) admin_credential_setup runs while the WiFi marker stands (no second dead-end)"
+fi
+if [ -f "$WIFI_MARKER" ]; then
+    bad "(j2) the WiFi provisional marker SURVIVED the owner choosing their own passphrase — the board would force the WiFi choice forever"
+else
+    ok "(j2) the owner's own WiFi passphrase clears the WiFi provisional marker"
+fi
+if printf '%s' "$OUT" | grep -q 'b success=1'; then
+    ok "(j3) the WiFi-only provisional setup reports success"
+else
+    bad "(j3) the WiFi-only provisional setup did not report success (out: $OUT)"
+fi
+if printf '%s' "$OUT" | grep -q 'ownerwifi123'; then
+    bad "(j4) the WiFi passphrase VALUE was echoed back in the reply"
+else
+    ok "(j4) no credential value appears in the reply"
+fi
+
+# The admin marker is what authorises a ROOT-password change. In the WiFi-only
+# state root already has a credential the owner chose, so the method must NOT
+# touch /etc/shadow (the board sends the admin fields always; a replay must not
+# silently re-write root's password from a session-less caller).
+shadow_hash_before=$(cat "$SHADOW")
+shadow_set
+no_provisional_marker
+wifi_provisional_marker
+run_method admin_credential_setup \
+    '{"password":"differentpw9","password2":"differentpw9","wifi_passphrase":"ownerwifi123"}'
+if [ "$(cat "$SHADOW")" = "$shadow_hash_before" ]; then
+    ok "(j5) WiFi-only state leaves root's credential untouched (no admin marker, no root rewrite)"
+else
+    bad "(j5) the method rewrote root's /etc/shadow in the WiFi-only state — the admin marker is the only authorisation for that"
+fi
+
+# Still fail closed: the method is a WRITE on a session-less surface, so it must
+# keep refusing an unusable root credential even with a WiFi marker standing.
+shadow_empty
+no_provisional_marker
+wifi_provisional_marker
+run_method admin_credential_setup \
+    '{"password":"ownerchosen1","password2":"ownerchosen1","wifi_passphrase":"ownerwifi123"}'
+if printf '%s' "$OUT" | grep -q 's error=no-admin-credential' && [ -f "$WIFI_MARKER" ]; then
+    ok "(j6) WiFi-only state is still REFUSED while root has no usable credential"
+else
+    bad "(j6) the WiFi-only path ran on an unset root hash: exists=$( [ -f "$WIFI_MARKER" ] && echo yes || echo no ), out: $OUT"
+fi
+
+# And with NEITHER marker the method stays inert (its original contract).
+shadow_set
+no_provisional_marker
+no_wifi_provisional_marker
+run_method admin_credential_setup \
+    '{"password":"ownerchosen1","password2":"ownerchosen1","wifi_passphrase":"ownerwifi123"}'
+if printf '%s' "$OUT" | grep -q 's error=not-provisional'; then
+    ok "(j7) with no marker at all the setup stays disabled (not-provisional)"
+else
+    bad "(j7) the setup ran with no marker standing (out: $OUT)"
+fi
+
+# The probe reports the WiFi fact whether or not the admin marker stands, so the
+# board can tell the two provisional states apart (and require the field).
+shadow_set
+no_provisional_marker
+wifi_provisional_marker
+run_method auth_status
+if printf '%s' "$OUT" | grep -q 'b private_wifi_provisional=1' \
+        && printf '%s' "$OUT" | grep -q 'b provisional=0'; then
+    ok "(j8) auth_status separates the WiFi marker from the admin one"
+else
+    bad "(j8) auth_status did not report the WiFi-only state (out: $OUT)"
 fi
 
 # --- (g) rpcd needs the method advertised --------------------------------------
