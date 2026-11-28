@@ -47,6 +47,7 @@ MARKER="$TMP/etc/admin-credential-provisional"
 WIFI_MARKER="$TMP/etc/private-wifi-credential-provisional"
 CALLS="$TMP/tollgate.calls"
 JSON_OUT="$TMP/json.out"
+UCI_STORE="$TMP/uci.store"
 mkdir -p "$BIN" "$TMP/etc"
 : > "$CALLS"
 
@@ -69,6 +70,50 @@ printf '%s\n' "$*" >> "$TOLLGATE_CALLS"
 echo '{"stub":"tollgate-cli"}'
 CLI
 chmod +x "$BIN/tollgate"
+
+# --- stub uci: a real get/set round trip on a flat key=value file --------------
+# The setup method writes the private PSK and then READS IT BACK to decide
+# whether the owner's passphrase actually landed before it drops the provisional
+# marker. A no-op `uci` stub would make that convergence check vacuous (or, with
+# no stub at all, silently skip the marker drop), so the stub stores what it is
+# given: `uci set a.b.key=value` records "a.b.key=value" and `uci get a.b.key`
+# prints the last value written for that key. `commit`, `delete` and `show`
+# succeed without output, so any other plugin path still behaves.
+cat > "$BIN/uci" <<'UCI'
+#!/bin/sh
+. "$UCI_STORE_LIB"
+case "$1" in
+  -q) shift ;;
+esac
+case "$1" in
+  set)
+    _kv=$2
+    _k=${_kv%%=*}
+    _v=${_kv#*=}
+    uci_store_put "$_k" "$_v"
+    exit 0
+    ;;
+  get)
+    uci_store_get "$2"
+    ;;
+  *) exit 0 ;;
+esac
+UCI
+chmod +x "$BIN/uci"
+cat > "$TMP/uci-store.sh" <<'LIB'
+UCI_STORE_LIB_SELF="$UCI_STORE"
+uci_store_put() {
+    _tmp="$UCI_STORE_LIB_SELF.new"
+    grep -v "^$1=" "$UCI_STORE_LIB_SELF" > "$_tmp" 2>/dev/null || :
+    printf '%s=%s\n' "$1" "$2" >> "$_tmp"
+    mv "$_tmp" "$UCI_STORE_LIB_SELF"
+}
+uci_store_get() {
+    _line=$(grep "^$1=" "$UCI_STORE_LIB_SELF" 2>/dev/null | tail -n 1)
+    [ -n "$_line" ] || exit 1
+    printf '%s\n' "${_line#*=}"
+}
+LIB
 
 # --- the shipped plugin, with its jshn include rewritten -----------------------
 sed "s|^\. /usr/share/libubox/jshn.sh|. $TMP/jshn.sh|" "$PLUGIN" > "$TMP/plugin.sh"
@@ -96,15 +141,18 @@ run_method() {
     _in=${2:-}
     : > "$JSON_OUT"
     : > "$CALLS"
+    : > "$UCI_STORE"
     if [ -n "$_in" ]; then
         OUT=$(printf '%s' "$_in" | \
             TOLLGATE_SHADOW_FILE="$SHADOW" ADMIN_PROVISIONAL_MARKER="$MARKER" \
             PRIVATE_WIFI_PROVISIONAL_MARKER="$WIFI_MARKER" \
+            UCI_STORE="$UCI_STORE" UCI_STORE_LIB="$TMP/uci-store.sh" \
             TOLLGATE_CALLS="$CALLS" \
             JSON_OUT="$JSON_OUT" PATH="$BIN:$PATH" sh "$TMP/plugin.sh" call "$_m" 2>&1)
     else
         OUT=$(TOLLGATE_SHADOW_FILE="$SHADOW" ADMIN_PROVISIONAL_MARKER="$MARKER" \
             PRIVATE_WIFI_PROVISIONAL_MARKER="$WIFI_MARKER" \
+            UCI_STORE="$UCI_STORE" UCI_STORE_LIB="$TMP/uci-store.sh" \
             TOLLGATE_CALLS="$CALLS" \
             JSON_OUT="$JSON_OUT" PATH="$BIN:$PATH" sh "$TMP/plugin.sh" call "$_m" 2>&1)
     fi
@@ -373,6 +421,35 @@ if printf '%s' "$OUT" | grep -q 'b private_wifi_provisional=1' \
     ok "(j8) auth_status separates the WiFi marker from the admin one"
 else
     bad "(j8) auth_status did not report the WiFi-only state (out: $OUT)"
+fi
+
+# Convergence, not assumption: a radios write that does NOT take must keep the
+# forced WiFi choice. Otherwise the board walks the owner to a dashboard while
+# the AP still broadcasts a password nobody chose — the exact failure this card
+# exists to prevent, just moved one step later.
+cat > "$BIN/uci-fail" <<'UCIFAIL'
+#!/bin/sh
+exit 1
+UCIFAIL
+chmod +x "$BIN/uci-fail"
+shadow_set
+no_provisional_marker
+wifi_provisional_marker
+# Replace the working uci with the failing one for this case only.
+mv "$BIN/uci" "$BIN/uci.real"; cp "$BIN/uci-fail" "$BIN/uci"
+: > "$JSON_OUT"; : > "$CALLS"
+OUT=$(printf '%s' '{"password":"ownerchosen1","password2":"ownerchosen1","wifi_passphrase":"ownerwifi123"}' | \
+    TOLLGATE_SHADOW_FILE="$SHADOW" ADMIN_PROVISIONAL_MARKER="$MARKER" \
+    PRIVATE_WIFI_PROVISIONAL_MARKER="$WIFI_MARKER" \
+    UCI_STORE="$UCI_STORE" UCI_STORE_LIB="$TMP/uci-store.sh" \
+    TOLLGATE_CALLS="$CALLS" JSON_OUT="$JSON_OUT" \
+    PATH="$BIN:$PATH" sh "$TMP/plugin.sh" call admin_credential_setup 2>&1)
+RC=$?
+mv "$BIN/uci.real" "$BIN/uci"
+if [ -f "$WIFI_MARKER" ] && printf '%s' "$OUT" | grep -q 's error=wifi-marker-not-removed'; then
+    ok "(j9) a radios write that did not take KEEPS the WiFi marker (and says so)"
+else
+    bad "(j9) the WiFi marker was dropped although the passphrase never landed (exists=$( [ -f "$WIFI_MARKER" ] && echo yes || echo no ), out: $OUT)"
 fi
 
 # --- (g) rpcd needs the method advertised --------------------------------------

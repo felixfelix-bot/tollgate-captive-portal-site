@@ -153,74 +153,129 @@ case "$1" in
     # FIRST-RUN, PRE-AUTH: while the install-time marker stands, the owner
     # chooses their OWN root password and private-WiFi passphrase WITHOUT a
     # session. This is the only method that runs before authentication, and only
-    # because the generated credential is deliberately never printed — there is
-    # nothing to log in with until the owner sets one. Guarded to the provisional
-    # window: it refuses the moment the marker is gone, and it is reachable only
-    # on the management path (the board is not on the captive/guest network).
-    # It sets ONLY the root password and the private radios' PSK; nothing else.
+    # because the package default credential is a value anyone can read off the
+    # package — there is nothing to log in with that the owner chose. It is
+    # reachable only on the management path (the board is not on the
+    # captive/guest network).
+    #
+    # TWO INDEPENDENT PROVISIONAL FACTS, TWO INDEPENDENTLY AUTHORISED WRITES.
+    # The admin marker authorises the ROOT-PASSWORD write; the WiFi marker
+    # authorises the PRIVATE-PSK write. Each is checked on its own, because the
+    # two can come apart in BOTH directions and either half being unreachable
+    # strands the owner on the forced screen:
+    #
+    #   * both markers stand (a fresh install): both writes are owed and both
+    #     run, in one round trip — the card's "same first-login step";
+    #   * only the WiFi marker stands: the owner already chose a root password
+    #     (`passwd root`, LuCI, the installer) and the radios still carry the
+    #     package default. Gating the whole method on the ADMIN marker made this
+    #     state a DEAD END — the board's forced screen is unbypassable while
+    #     EITHER marker stands, and this method is the only writer of the PSK, so
+    #     submission could never succeed. Here ONLY the PSK is written and root's
+    #     /etc/shadow is left alone: a session-less caller must not be able to
+    #     rewrite the root credential at a moment the marker says the owner
+    #     already chose it (t_f0e98e03 (j5));
+    #   * only the admin marker stands: as before — root's password is written,
+    #     the WiFi field is optional and the WiFi marker is not ours to clear.
+    #
+    # With NEITHER marker the method is disabled, as it always was.
     if [ "$2" = "admin_credential_setup" ]; then
-        if ! admin_credential_provisional; then
+        ADMIN_OWED=0
+        WIFI_OWED=0
+        admin_credential_provisional && ADMIN_OWED=1
+        private_wifi_provisional && WIFI_OWED=1
+        if [ "$ADMIN_OWED" = 0 ] && [ "$WIFI_OWED" = 0 ]; then
             json_init
             json_add_boolean "success" 0
             json_add_string "error" "not-provisional"
-            json_add_string "message" "this router's credential is not provisional; the first-run setup is disabled"
+            json_add_string "message" "this router's credentials are not provisional; the first-run setup is disabled"
             json_dump
+            exit 0
+        fi
+        # With the admin marker standing, the method is allowed to run against an
+        # unusable root credential — that is its purpose (it is how the owner
+        # GETS a credential; the marker authorises the write). With ONLY the WiFi
+        # marker standing there is no such authorisation: the marker says the
+        # owner already chose root's password, so an unreadable/empty hash means
+        # the state is not what the marker claims and no session-less write to
+        # the router may proceed. Fail closed exactly as every other method does.
+        if [ "$ADMIN_OWED" = 0 ] && ! credential_usable; then
+            json_credential_refusal
             exit 0
         fi
         INPUT=$(cat)
         PW=$(echo "$INPUT" | jsonfilter -e '@.password' 2>/dev/null)
         PW2=$(echo "$INPUT" | jsonfilter -e '@.password2' 2>/dev/null)
         WIFI=$(echo "$INPUT" | jsonfilter -e '@.wifi_passphrase' 2>/dev/null)
-        if [ "${#PW}" -lt 8 ]; then
-            json_init
-            json_add_boolean "success" 0
-            json_add_string "error" "weak-password"
-            json_add_string "message" "Use at least 8 characters for the admin password"
-            json_dump
-            exit 0
-        fi
-        if [ -n "$PW2" ] && [ "$PW" != "$PW2" ]; then
-            json_init
-            json_add_boolean "success" 0
-            json_add_string "error" "mismatch"
-            json_add_string "message" "The two admin passwords do not match"
-            json_dump
-            exit 0
-        fi
-        printf '%s\n%s\n' "$PW" "$PW" | passwd root >/dev/null 2>&1
-        case "$(root_hash_state)" in
-            set|locked) : ;;
-            *)
+        if [ "$ADMIN_OWED" = 1 ]; then
+            if [ "${#PW}" -lt 8 ]; then
                 json_init
                 json_add_boolean "success" 0
-                json_add_string "error" "password-not-applied"
-                json_add_string "message" "the router did not accept the new admin password"
+                json_add_string "error" "weak-password"
+                json_add_string "message" "Use at least 8 characters for the admin password"
                 json_dump
                 exit 0
-                ;;
-        esac
+            fi
+            if [ -n "$PW2" ] && [ "$PW" != "$PW2" ]; then
+                json_init
+                json_add_boolean "success" 0
+                json_add_string "error" "mismatch"
+                json_add_string "message" "The two admin passwords do not match"
+                json_dump
+                exit 0
+            fi
+            printf '%s\n%s\n' "$PW" "$PW" | passwd root >/dev/null 2>&1
+            case "$(root_hash_state)" in
+                set|locked) : ;;
+                *)
+                    json_init
+                    json_add_boolean "success" 0
+                    json_add_string "error" "password-not-applied"
+                    json_add_string "message" "the router did not accept the new admin password"
+                    json_dump
+                    exit 0
+                    ;;
+            esac
+        fi
         if [ -n "$WIFI" ] && [ "${#WIFI}" -ge 8 ] && [ "${#WIFI}" -le 63 ]; then
             uci -q set wireless.private_radio0.key="$WIFI" 2>/dev/null
             uci -q set wireless.private_radio1.key="$WIFI" 2>/dev/null
             uci -q commit wireless 2>/dev/null
             ubus call network.wireless reload >/dev/null 2>&1
-            # The owner's own passphrase now stands: drop the WiFi marker so the
-            # board stops forcing a WiFi choice. It is LEFT IN PLACE when the
-            # WiFi was not set, so the forced choice persists — the UI requires
-            # the field whenever this marker stands.
-            rm -f "$PRIVATE_WIFI_PROVISIONAL_MARKER" 2>/dev/null
+            # Convergence, not assumption: only drop the WiFi marker once the
+            # radios actually carry the owner's passphrase. A failed uci write
+            # must keep the forced choice, otherwise the board walks the owner to
+            # a dashboard while the AP still broadcasts a password nobody chose.
+            if uci -q get wireless.private_radio0.key 2>/dev/null | grep -qxF -- "$WIFI"; then
+                # The owner's own passphrase now stands: drop the WiFi marker so
+                # the board stops forcing a WiFi choice. It is LEFT IN PLACE when
+                # the WiFi was not set, so the forced choice persists — the UI
+                # requires the field whenever this marker stands.
+                rm -f "$PRIVATE_WIFI_PROVISIONAL_MARKER" 2>/dev/null
+            fi
         fi
-        rm -f "$ADMIN_PROVISIONAL_MARKER" 2>/dev/null
+        if [ "$ADMIN_OWED" = 1 ]; then
+            rm -f "$ADMIN_PROVISIONAL_MARKER" 2>/dev/null
+        fi
         json_init
+        # The reply is ordered by what STILL stands, so the board can keep the
+        # operator on the forced screen for exactly the half that did not take.
         if admin_credential_provisional; then
             json_add_boolean "success" 0
             json_add_boolean "provisional" 1
             json_add_string "error" "marker-not-removed"
             json_add_string "message" "the admin password was set but the first-run marker could not be cleared; retry"
+        elif private_wifi_provisional; then
+            json_add_boolean "success" 0
+            json_add_boolean "provisional" 0
+            json_add_boolean "private_wifi_provisional" 1
+            json_add_string "error" "wifi-marker-not-removed"
+            json_add_string "message" "the admin password was set but the management WiFi passphrase could not be applied; retry"
         else
             json_add_boolean "success" 1
             json_add_boolean "provisional" 0
-            json_add_string "message" "your admin password is set; sign in with it"
+            json_add_boolean "private_wifi_provisional" 0
+            json_add_string "message" "your credentials are set; sign in with them"
         fi
         json_dump
         exit 0
